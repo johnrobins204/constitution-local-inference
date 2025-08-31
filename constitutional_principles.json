@@ -1,0 +1,24 @@
+{
+  "constitutional_principles": [
+    {
+      "principle": "Separation of Powers",
+      "description": "The division of government responsibilities into distinct branches to limit any one branch from exercising the core functions of another."
+    },
+    {
+      "principle": "Checks and Balances",
+      "description": "A system that ensures that no one branch of government becomes too powerful by providing each branch with the means to limit the powers of the others."
+    },
+    {
+      "principle": "Federalism",
+      "description": "A system of government in which power is divided between a central authority and constituent political units."
+    },
+    {
+      "principle": "Judicial Review",
+      "description": "The power of courts to assess whether a law is in compliance with the constitution."
+    },
+    {
+      "principle": "Individual Rights",
+      "description": "The rights guaranteed to individuals, often enshrined in a constitution, protecting them from government overreach."
+    }
+  ]
+}
