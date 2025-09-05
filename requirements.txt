@@ -1,0 +1,8 @@
+requests
+python-dotenv
+tqdm
+pandas
+scikit-learn
+numpy
+matplotlib
+ruff
