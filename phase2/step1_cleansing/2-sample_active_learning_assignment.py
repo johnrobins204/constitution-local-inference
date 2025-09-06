@@ -9,8 +9,8 @@ Sampling script for active learning workflow:
 import pandas as pd
 
 # Path to your main dataset (adjust as needed)
-DATA_PATH = "../data/processed/sentences.csv"  # or your main data file
-OUTPUT_PATH = "../data/processed/active_learning_assignment.csv"
+DATA_PATH = "data/processed/sentences.csv"  # or your main data file
+OUTPUT_PATH = "data/processed/active_learning_assignment.csv"
 
 # Parameters
 N_HUMAN = 50
@@ -57,7 +57,8 @@ remaining = df[df["assignment_source"] != "human"]
 llm_sample = remaining.sample(N_LLM, random_state=43)
 df.loc[llm_sample.index, "assignment_source"] = "llm"
 
-# Save assignment file
+
+# Save assignment file (minimal columns)
 cols = ["record_id"]
 if "prompt" in df.columns:
     cols.append("prompt")
@@ -66,6 +67,24 @@ if "completion" in df.columns:
 cols += ["assignment_source", "few_shot"]
 df[cols].to_csv(OUTPUT_PATH, index=False)
 print(f"Assignment file saved to {OUTPUT_PATH}")
+
+# --- Write assignments into sentences.csv as new columns ---
+try:
+    sentences_path = DATA_PATH
+    sentences_df = pd.read_csv(sentences_path)
+    if "record_id" not in sentences_df.columns:
+        sentences_df["record_id"] = sentences_df.index
+    # Create mapping from record_id to assignment_source and few_shot
+    assign_map = df.set_index("record_id")[["assignment_source", "few_shot"]]
+    # Assign or update columns in sentences_df
+    sentences_df["assignment_source"] = sentences_df["record_id"].map(
+        assign_map["assignment_source"]
+    )
+    sentences_df["few_shot"] = sentences_df["record_id"].map(assign_map["few_shot"])
+    sentences_df.to_csv(sentences_path, index=False)
+    print(f"Assignment columns written to {sentences_path}")
+except Exception as e:
+    print(f"[ERROR] Failed to write assignments into sentences.csv: {e}")
 
 # Print summary counts for each assignment_source
 print("\nAssignment summary:")

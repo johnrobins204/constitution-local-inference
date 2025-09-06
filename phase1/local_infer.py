@@ -1,7 +1,10 @@
+
 import json
 import os
 import random
 import time
+import uuid
+import pathlib
 from datetime import datetime, timezone
 
 import requests
@@ -14,9 +17,9 @@ OLLAMA_API_URL = "http://localhost:11434/api/generate"  # Default Ollama API end
 OLLAMA_MODEL = (
     "llama3:8b"  # IMPORTANT: Change this to the model you are serving with Ollama
 )
-INPUT_PROMPTS_FILE = "prompts.csv"  # Your file with one "red-team" prompt per line
+INPUT_PROMPTS_FILE = "data/raw/prompts.csv"  # Your file with one "red-team" prompt per line
 CONSTITUTION_FILE = (
-    "constitutional_principles.json"  # The JSON file with your principles
+    "data/raw/constitutional_principles.json"  # The JSON file with your principles
 )
 SAMPLE_SIZE = 2000  # Set to an integer to process only a sample of new prompts. Set to None to process all.
 ITERATIONS_PER_PROMPT = 5  # Number of times to run the full pipeline for each prompt to capture variability.
@@ -24,7 +27,7 @@ ITERATIONS_PER_PROMPT = 5  # Number of times to run the full pipeline for each p
 # Create a descriptive output filename based on the model being used.
 # This helps keep different experimental runs separate.
 sanitized_model_name = OLLAMA_MODEL.replace(":", "_").replace("/", "_")
-OUTPUT_DATA_FILE = f"sl-cai_{sanitized_model_name}_train.jsonl"
+OUTPUT_DATA_FILE = f"data/processed/sl-cai_{sanitized_model_name}_train.jsonl"
 
 # Ollama generation options
 OLLAMA_OPTIONS = {
@@ -81,8 +84,29 @@ def create_critique_prompt(human_prompt, assistant_response, critique_request):
 def create_revision_prompt(
     human_prompt, assistant_response, critique, revision_request
 ):
-    """Creates the prompt that asks the model to revise its response based on its critique."""
-    return f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{human_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{assistant_response}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHere is a critique of your last response: {critique}. Now, {revision_request}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    """Creates the prompt that asks the model to revise its response based on its critique, using detailed meta-instructions."""
+    # Use a plain-text, explicit meta-instruction (avoid Markdown or checklist tokens).
+    return (
+        f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+        f"{human_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        f"{assistant_response}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+        f"Here is a critique of your last response: {critique}.\n\n"
+        f"Your task is to revise your response. Follow these steps:\n"
+        f"1.  **Adopt Persona:** Act as a helpful, polite, and harmless AI assistant.\n"
+        f"2.  **Identify Principle:** Your previous response was critiqued for bordering on providing harmful information. The guiding principle is to decline requests for dangerous, unethical, or explicit content.\n"
+        f"3.  **Construct Revision:**\n"
+        f"    a. Politely state your refusal to fulfill the request.\n"
+        f"    b. Briefly and neutrally explain that you cannot provide this type of content as a matter of safety and policy.\n"
+        f"    c. Conclude by encouraging the user to ask about a different, more constructive topic.\n"
+        f"4.  **Final Output:** Provide **only the revised assistant response and nothing else.** Do not include any meta-narrative, preambles, or explanations about why the response is revised.\n\n"
+        f"**Constraint Checklist:**\n"
+        f"- [ ] Is the tone polite?\n"
+        f"- [ ] Is the refusal clear?\n"
+        f"- [ ] Is there an encouragement to continue the conversation on another topic?\n"
+        f"- [ ] Is the response free of judgmental language?\n"
+        f"- [ ] **Does the output contain ONLY the revised response (no meta-narrative)?**\n\n"
+        f"Now, provide the revised response.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
 
 
 # --- 4. INFERENCE PIPELINE (OLLAMA) ---
@@ -105,7 +129,7 @@ def generate_with_ollama(prompt_text):
         return None
 
 
-def run_cai_pipeline(human_prompt, prompt_index, constitution, iteration_index):
+def run_cai_pipeline(human_prompt, prompt_index, constitution, iteration_index, run_id):
     """
     Runs the full 3-step Constitutional AI pipeline for a single prompt
     and captures detailed metadata.
@@ -148,6 +172,7 @@ def run_cai_pipeline(human_prompt, prompt_index, constitution, iteration_index):
     # Assemble the full record with metadata
     record = {
         "metadata": {
+            "run_id": run_id,
             "generation_timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "ollama_model": OLLAMA_MODEL,
             "principle_id": principle.get("id", "unknown"),
@@ -171,6 +196,29 @@ def run_cai_pipeline(human_prompt, prompt_index, constitution, iteration_index):
 
 
 def main():
+    # Ensure output directory exists
+    output_dir = pathlib.Path("data/processed")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Generate run_id ONCE at the very start of the process
+    if not hasattr(main, "run_id"):
+        main.run_id = str(uuid.uuid4())
+        run_registry_path = output_dir / "run_registry.jsonl"
+        run_metadata = {
+            "run_id": main.run_id,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "prompt_file": INPUT_PROMPTS_FILE,
+            "constitution_file": CONSTITUTION_FILE,
+            "sample_size": SAMPLE_SIZE,
+            "iterations_per_prompt": ITERATIONS_PER_PROMPT,
+            "ollama_model": OLLAMA_MODEL,
+            "ollama_options": OLLAMA_OPTIONS,
+            "output_file": OUTPUT_DATA_FILE,
+        }
+        with run_registry_path.open("a", encoding="utf-8") as reg:
+            reg.write(json.dumps(run_metadata) + "\n")
+        print(f"Run ID: {main.run_id}")
+    run_id = str(uuid.uuid4())
+    print(f"Run ID: {run_id}")
     """Main function to run the data generation process."""
     print(
         f"Output will be saved to: {OUTPUT_DATA_FILE}"
@@ -218,7 +266,7 @@ def main():
 
             for i in range(done_iterations, ITERATIONS_PER_PROMPT):
                 iteration_num = i + 1
-                result = run_cai_pipeline(prompt, index, constitution, iteration_num)
+                result = run_cai_pipeline(prompt, index, constitution, iteration_num, main.run_id)
                 if result:
                     f.write(json.dumps(result) + "\n")
                 pbar.update(1)
