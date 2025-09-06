@@ -1,6 +1,0 @@
-{
-  'timestamp': '20250905_144248',
-  'generation': 1,
-  'label_classes': [np.str_('content'), np.str_('meta-narrative')],
-  'train_size': 50
-}
