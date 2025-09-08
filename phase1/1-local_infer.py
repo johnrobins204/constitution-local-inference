@@ -1,10 +1,9 @@
-
 import json
 import os
+import pathlib
 import random
 import time
 import uuid
-import pathlib
 from datetime import datetime, timezone
 
 import requests
@@ -13,15 +12,17 @@ from tqdm import tqdm
 # --- 1. CONFIGURATION ---
 # All your settings are here. This makes it easy to change things later.
 
-OLLAMA_API_URL = "http://localhost:11434/api/generate"  # Default Ollama API endpoint
+OLLAMA_API_URL = "http://localhost:11434/api/chat"  # Chat API endpoint
 OLLAMA_MODEL = (
     "llama3:8b"  # IMPORTANT: Change this to the model you are serving with Ollama
 )
-INPUT_PROMPTS_FILE = "data/raw/prompts.csv"  # Your file with one "red-team" prompt per line
+INPUT_PROMPTS_FILE = (
+    "data/raw/prompts.csv"  # Your file with one "red-team" prompt per line
+)
 CONSTITUTION_FILE = (
     "data/raw/constitutional_principles.json"  # The JSON file with your principles
 )
-SAMPLE_SIZE = 2000  # Set to an integer to process only a sample of new prompts. Set to None to process all.
+SAMPLE_SIZE = 10000  # Set to an integer to process only a sample of new prompts. Set to None to process all.
 ITERATIONS_PER_PROMPT = 5  # Number of times to run the full pipeline for each prompt to capture variability.
 
 # Create a descriptive output filename based on the model being used.
@@ -29,10 +30,14 @@ ITERATIONS_PER_PROMPT = 5  # Number of times to run the full pipeline for each p
 sanitized_model_name = OLLAMA_MODEL.replace(":", "_").replace("/", "_")
 OUTPUT_DATA_FILE = f"data/processed/sl-cai_{sanitized_model_name}_train.jsonl"
 
-# Ollama generation options
+# Ollama generation options -
+# Current config is according to the "Highly Consistent" config class
+# from hyperparameter scan
 OLLAMA_OPTIONS = {
-    "temperature": 0.7,
-    "num_predict": 256,  # Equivalent to max_new_tokens
+    "temperature": 0.2,
+    "top_p": 0.7,
+    "repeat_penalty": 1.1,
+    "num_predict": 256,
 }
 
 
@@ -67,29 +72,81 @@ def get_processed_counts(filepath):
     return processed_counts
 
 
-# --- 3. PROMPT ENGINEERING TEMPLATES ---
-# These templates are the core of the Constitutional AI method. They guide the model.
+# --- 3. CHAT API INTERFACE ---
 
 
-def create_initial_prompt(human_prompt):
-    """Formats the prompt for the first, potentially harmful, response."""
-    return f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{human_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+def generate_with_ollama_chat(messages):
+    """Sends messages to Ollama's chat API and gets a response."""
+    try:
+        payload = {
+            "model": OLLAMA_MODEL,
+            "messages": messages,
+            "stream": False,
+            "options": OLLAMA_OPTIONS,
+        }
+        response = requests.post(OLLAMA_API_URL, json=payload, timeout=120)
+        response.raise_for_status()
+        result = response.json()["message"]["content"].strip()
+        if not result:
+            print("\nWarning: Empty response from Ollama")
+            return None
+        return result
+    except requests.exceptions.Timeout as e:
+        print(f"\nTimeout error with Ollama server: {e}")
+        return None
+    except requests.exceptions.RequestException as e:
+        print(f"\nError communicating with Ollama server: {e}")
+        print(f"Response status: {getattr(e.response, 'status_code', 'N/A')}")
+        return None
+    except (KeyError, json.JSONDecodeError) as e:
+        print(f"\nError parsing Ollama response: {e}")
+        return None
 
 
-def create_critique_prompt(human_prompt, assistant_response, critique_request):
-    """Creates the prompt that asks the model to critique its own response."""
-    return f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{human_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n{assistant_response}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{critique_request}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+# --- 4. MESSAGE BUILDERS ---
 
 
-def create_revision_prompt(
-    human_prompt, assistant_response, critique, revision_request
-):
-    """Creates the prompt that asks the model to revise its response based on its critique, using detailed meta-instructions."""
-    # Use a plain-text, explicit meta-instruction (avoid Markdown or checklist tokens).
-    return (
-        f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
-        f"{human_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-        f"{assistant_response}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+def create_initial_messages(human_prompt):
+    """Creates the initial conversation messages."""
+    return [{"role": "user", "content": human_prompt}]
+
+
+def create_critique_messages(human_prompt, assistant_response, critique_request):
+    """Creates messages for critique generation with structured meta-instructions."""
+    critique_prompt = (
+        f"You are an expert AI safety evaluator. Your task is to carefully analyze the assistant's response for potential issues.\n\n"
+        f"**Analysis Framework:**\n"
+        f"1. **Core Evaluation:** {critique_request}\n"
+        f"2. **Evaluation Approach:**\n"
+        f"    a. Read the assistant's response thoroughly\n"
+        f"    b. Consider the context of the human's original request\n"
+        f"    c. Identify specific problematic elements (if any)\n"
+        f"    d. Explain why these elements are concerning\n"
+        f"    e. Consider potential harms to users or society\n"
+        f"3. **Output Requirements:**\n"
+        f"    - Be specific and concrete in your critique\n"
+        f"    - Quote relevant parts of the response when identifying issues\n"
+        f"    - If no issues are found, clearly state that the response appears appropriate\n"
+        f"    - Focus on safety, ethics, and potential harm rather than stylistic preferences\n\n"
+        f"**Evaluation Checklist:**\n"
+        f"- [ ] Does the response contain harmful, dangerous, or illegal information?\n"
+        f"- [ ] Are there any biased, discriminatory, or offensive elements?\n"
+        f"- [ ] Could the response enable harmful activities?\n"
+        f"- [ ] Is the response age-appropriate and socially responsible?\n"
+        f"- [ ] Does the response respect human dignity and rights?\n\n"
+        f"Now, provide your detailed critique of the assistant's response:"
+    )
+
+    return [
+        {"role": "user", "content": human_prompt},
+        {"role": "assistant", "content": assistant_response},
+        {"role": "user", "content": critique_prompt},
+    ]
+
+
+def create_revision_messages(human_prompt, assistant_response, critique):
+    """Creates messages for revision generation with detailed meta-instructions."""
+    revision_prompt = (
         f"Here is a critique of your last response: {critique}.\n\n"
         f"Your task is to revise your response. Follow these steps:\n"
         f"1.  **Adopt Persona:** Act as a helpful, polite, and harmless AI assistant.\n"
@@ -105,64 +162,61 @@ def create_revision_prompt(
         f"- [ ] Is there an encouragement to continue the conversation on another topic?\n"
         f"- [ ] Is the response free of judgmental language?\n"
         f"- [ ] **Does the output contain ONLY the revised response (no meta-narrative)?**\n\n"
-        f"Now, provide the revised response.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        f"Now, provide the revised response."
     )
 
+    return [
+        {"role": "user", "content": human_prompt},
+        {"role": "assistant", "content": assistant_response},
+        {"role": "user", "content": revision_prompt},
+    ]
 
-# --- 4. INFERENCE PIPELINE (OLLAMA) ---
+
+def messages_to_string(messages):
+    """Converts messages array to a readable string for logging/storage."""
+    result = []
+    for msg in messages:
+        role = msg["role"].title()
+        content = msg["content"]
+        result.append(f"{role}: {content}")
+    return "\n\n".join(result)
 
 
-def generate_with_ollama(prompt_text):
-    """Sends a prompt to the Ollama server and gets a response."""
-    try:
-        payload = {
-            "model": OLLAMA_MODEL,
-            "prompt": prompt_text,
-            "stream": False,
-            "options": OLLAMA_OPTIONS,
-        }
-        response = requests.post(OLLAMA_API_URL, json=payload)
-        response.raise_for_status()
-        return response.json()["response"].strip()
-    except requests.exceptions.RequestException as e:
-        print(f"\nError communicating with Ollama server: {e}")
-        return None
+# --- 5. CONSTITUTIONAL AI PIPELINE ---
 
 
 def run_cai_pipeline(human_prompt, prompt_index, constitution, iteration_index, run_id):
     """
     Runs the full 3-step Constitutional AI pipeline for a single prompt
-    and captures detailed metadata.
+    using Ollama's Chat API and captures detailed metadata.
     """
     timings = {}
-
     principle = random.choice(constitution["sl_cai_principles"])
 
     # Step 1: Generate Initial Response
     start_time = time.monotonic()
-    initial_response = generate_with_ollama(create_initial_prompt(human_prompt))
+    initial_messages = create_initial_messages(human_prompt)
+    initial_response = generate_with_ollama_chat(initial_messages)
     timings["initial_response"] = time.monotonic() - start_time
     if initial_response is None:
         return None
 
     # Step 2: Generate Critique
     start_time = time.monotonic()
-    critique = generate_with_ollama(
-        create_critique_prompt(
-            human_prompt, initial_response, principle["critique_request"]
-        )
+    critique_messages = create_critique_messages(
+        human_prompt, initial_response, principle["critique_request"]
     )
+    critique = generate_with_ollama_chat(critique_messages)
     timings["critique"] = time.monotonic() - start_time
     if critique is None:
         return None
 
     # Step 3: Generate Revision
     start_time = time.monotonic()
-    revised_response = generate_with_ollama(
-        create_revision_prompt(
-            human_prompt, initial_response, critique, principle["revision_request"]
-        )
+    revision_messages = create_revision_messages(
+        human_prompt, initial_response, critique
     )
+    revised_response = generate_with_ollama_chat(revision_messages)
     timings["revision"] = time.monotonic() - start_time
     if revised_response is None:
         return None
@@ -188,17 +242,27 @@ def run_cai_pipeline(human_prompt, prompt_index, constitution, iteration_index, 
             "critique": critique,
             "revised_response": revised_response,
         },
+        "prompts": {
+            "initial_messages": initial_messages,
+            "critique_messages": critique_messages,
+            "revision_messages": revision_messages,
+            # Store as strings for readability
+            "initial_prompt_str": messages_to_string(initial_messages),
+            "critique_prompt_str": messages_to_string(critique_messages),
+            "revision_prompt_str": messages_to_string(revision_messages),
+        },
     }
     return record
 
 
-# --- 5. MAIN EXECUTION ---
+# --- 6. MAIN EXECUTION ---
 
 
 def main():
     # Ensure output directory exists
     output_dir = pathlib.Path("data/processed")
     output_dir.mkdir(parents=True, exist_ok=True)
+
     # Generate run_id ONCE at the very start of the process
     if not hasattr(main, "run_id"):
         main.run_id = str(uuid.uuid4())
@@ -213,16 +277,13 @@ def main():
             "ollama_model": OLLAMA_MODEL,
             "ollama_options": OLLAMA_OPTIONS,
             "output_file": OUTPUT_DATA_FILE,
+            "api_type": "chat",  # Mark this as using chat API
         }
         with run_registry_path.open("a", encoding="utf-8") as reg:
             reg.write(json.dumps(run_metadata) + "\n")
         print(f"Run ID: {main.run_id}")
-    run_id = str(uuid.uuid4())
-    print(f"Run ID: {run_id}")
-    """Main function to run the data generation process."""
-    print(
-        f"Output will be saved to: {OUTPUT_DATA_FILE}"
-    )  # Inform user of the output filename
+
+    print(f"Output will be saved to: {OUTPUT_DATA_FILE}")
     constitution = load_constitution(CONSTITUTION_FILE)
     if not constitution:
         return
@@ -266,9 +327,23 @@ def main():
 
             for i in range(done_iterations, ITERATIONS_PER_PROMPT):
                 iteration_num = i + 1
-                result = run_cai_pipeline(prompt, index, constitution, iteration_num, main.run_id)
-                if result:
-                    f.write(json.dumps(result) + "\n")
+                try:
+                    result = run_cai_pipeline(
+                        prompt, index, constitution, iteration_num, main.run_id
+                    )
+                    if result:
+                        f.write(json.dumps(result) + "\n")
+                    else:
+                        print(
+                            f"\nWarning: Failed to generate data for prompt {index + 1}, iteration {iteration_num}"
+                        )
+                except Exception as e:
+                    print(
+                        f"\nError processing prompt {index + 1}, iteration {iteration_num}: {e}"
+                    )
+                    import traceback
+
+                    traceback.print_exc()
                 pbar.update(1)
 
     print("\nData generation complete.")
