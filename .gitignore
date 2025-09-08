@@ -29,3 +29,4 @@ venv/
 
 # Ignore brand brief
 refs/brand_brief.json
+data/processed/sl-cai_llama3_8b_train.jsonl
