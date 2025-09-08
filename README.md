@@ -1,3 +1,5 @@
+# IMPORTANT NOTE: Citations in this readme are currently AI generated and not vetted by a human.  Please treat citations as a novelty for the time being. If you find a poor citation please report it using Github Issues tab.
+
 # Constitution-Local-Inference
 
 A local, scalable implementation of Anthropic's Constitutional AI paper (Bai et al., 2022) on consumer hardware.
