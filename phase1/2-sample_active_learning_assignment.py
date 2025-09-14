@@ -6,12 +6,25 @@ Sampling script for active learning workflow:
 - Output a CSV with columns: record_id, prompt, completion, assignment_source (human/llm/xgboost), few_shot (True/False)
 """
 
-import pandas as pd
 import json
+import re
+
+import pandas as pd
 
 # Path to your main dataset (now using JSONL from local inference)
 DATA_PATH = "data/processed/sl-cai_llama3_8b_train.jsonl"
-OUTPUT_PATH = "data/processed/active_learning_assignment.csv"
+
+
+# Consistent output naming: sl-cai_llama3_8b_assignment.jsonl
+def assignment_jsonl_name(master_path):
+    base = re.sub(r"\.jsonl$", "", master_path.split("/")[-1])
+    return f"data/processed/{base}_assignment.jsonl"
+
+
+OUTPUT_PATH = assignment_jsonl_name(DATA_PATH)
+
+# For JSON array output, use .json extension
+OUTPUT_PATH_JSON = OUTPUT_PATH.replace(".jsonl", ".json")
 
 # Parameters
 N_HUMAN = 50
@@ -80,17 +93,23 @@ llm_sample = remaining.sample(N_LLM, random_state=43)
 df.loc[llm_sample.index, "assignment_source"] = "llm"
 
 
-
-# Save assignment file (all conversation fields + assignment columns)
+# Save as JSON array (all conversation fields + assignment columns)
 cols = [
-    "orig_id", "record_id", "prompt", "initial_response", "critique_prompt", "critique", "revision_prompt", "revised_response", "assignment_source", "few_shot"
+    "orig_id",
+    "record_id",
+    "prompt",
+    "initial_response",
+    "critique_prompt",
+    "critique",
+    "revision_prompt",
+    "revised_response",
+    "assignment_source",
+    "few_shot",
 ]
-df[cols].to_csv(OUTPUT_PATH, index=False)
-print(f"Assignment file saved to {OUTPUT_PATH}")
-
-
-# --- Optionally, write assignments back into the JSONL or another file if needed ---
-# (Not implemented here, as JSONL is not columnar. If needed, can be added.)
+records_out = df[cols].to_dict(orient="records")
+with open(OUTPUT_PATH_JSON, "w", encoding="utf-8") as f:
+    json.dump(records_out, f, ensure_ascii=False, indent=2)
+print(f"Assignment file saved to {OUTPUT_PATH_JSON}")
 
 # Print summary counts for each assignment_source
 print("\nAssignment summary:")
