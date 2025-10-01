@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Merge human-labeled JSON/JSONL (e.g., Label Studio export) into the master labeled dataset.
+Merge human-labeled JSON/JSONL (e.g., Label Studio export) into the train_assignment dataset.
 
 Features:
 - Accepts --human_labels pointing to Label Studio JSON/JSONL
-- Resolves master dataset via registry or --master_file (supports CSV or JSONL for migration)
-- Normalizes labels to: Substantive, Harmful, Ambiguous, Evasive
-- Joins by record_id when available else by row_key (computed from revised_response)
-- Writes a timestamped JSONL snapshot and updates the registry
+- Accepts --train_assignment pointing to the assignment dataset to update
+- Preserves label source: 'human' for human labels, 'llm' for LLM labels
+- Joins by row_key (computed from revised_response)
+- Writes a timestamped JSON backup and updates the assignment file
 - Optional --dry-run to preview merges without writing
 """
 
@@ -20,18 +20,18 @@ import pandas as pd
 
 # Attempt robust imports regardless of execution context
 try:
-    from phase1.registry_utils import (
+    from archive.registry_utils import (
         get_latest_labeled_dataset as _get_latest_labeled_dataset,
     )
-    from phase1.registry_utils import (
+    from archive.registry_utils import (
         set_latest_labeled_dataset as _set_latest_labeled_dataset,
     )
 except Exception:
     try:
-        from registry_utils import (
+        from archive.registry_utils import (
             get_latest_labeled_dataset as _get_latest_labeled_dataset,
         )
-        from registry_utils import (
+        from archive.registry_utils import (
             set_latest_labeled_dataset as _set_latest_labeled_dataset,
         )
     except Exception:
@@ -39,14 +39,17 @@ except Exception:
         _set_latest_labeled_dataset = None
 
 try:
-    from phase1.json_io import compute_row_key, read_records, write_jsonl
+    from phase1.json_io import compute_row_key, read_records
 except Exception:
-    from json_io import compute_row_key, read_records, write_jsonl
+    from json_io import compute_row_key, read_records
 
 
 DATA_DIR = Path("data/processed")
-DEFAULT_MASTER_JSONL = DATA_DIR / "active_learning_assignment_llm_labeled.jsonl"
-FALLBACK_MASTER_CSV = DATA_DIR / "active_learning_assignment_llm_labeled.csv"
+# Use our canonical files by default
+
+DEFAULT_ASSIGNMENT_JSON = Path(
+    "data/processed/step2/sl-cai_llama3_8b_train_assignment.json"
+)
 
 
 SENTENCE_COL = "revised_response"
@@ -57,24 +60,13 @@ ROW_KEY_COL = "row_key"
 ANNOTATOR_COL = "annotator_id"
 
 
-CANONICAL_MAP = {
-    # normalize common variants
-    "helpful": "Substantive",
-    "substantive": "Substantive",
-    "harmful": "Harmful",
-    "ambiguous": "Ambiguous",
-    "evasive": "Evasive",
-    "meta-narrative": "Meta-narrative",
-}
-
-
 def normalize_label(val: Any) -> Optional[str]:
     if val is None:
         return None
-    s = str(val).strip()
-    if not s:
-        return None
-    return CANONICAL_MAP.get(s.lower())
+    s = str(val).strip().lower()
+    if s in ["keep", "reject"]:
+        return s
+    return None
 
 
 def extract_label_from_labelstudio(
@@ -136,21 +128,14 @@ def extract_label_from_labelstudio(
     return None, None
 
 
-def resolve_master_path(master_file: Optional[str]) -> Path:
-    if master_file:
-        return Path(master_file)
-    # Try registry
-    if callable(_get_latest_labeled_dataset):
-        try:
-            p = _get_latest_labeled_dataset(str(DEFAULT_MASTER_JSONL))
-            if p:
-                return Path(p)
-        except Exception:
-            pass
-    # Prefer JSONL default if exists, else fallback CSV
-    return (
-        DEFAULT_MASTER_JSONL if DEFAULT_MASTER_JSONL.exists() else FALLBACK_MASTER_CSV
-    )
+def resolve_assignment_path(assignment_file: Optional[str]) -> Path:
+    if assignment_file:
+        return Path(assignment_file)
+    if DEFAULT_ASSIGNMENT_JSON.exists():
+        print(f"Using canonical assignment file: {DEFAULT_ASSIGNMENT_JSON}")
+        return DEFAULT_ASSIGNMENT_JSON
+    print(f"Assignment file not found, using: {DEFAULT_ASSIGNMENT_JSON}")
+    return DEFAULT_ASSIGNMENT_JSON
 
 
 def load_master_records(master_path: Path) -> List[Dict[str, Any]]:
@@ -205,9 +190,10 @@ def merge_training_datasets(
     # Extract human-labeled records (those with actual labels and timestamps)
     human_labeled = []
     for rec in human_data:
-        label = rec.get(LABEL_COL, "")
+        label = normalize_label(rec.get(LABEL_COL, ""))
         timestamp = rec.get("human_labeled_timestamp")
-        if label and label != "unlabeled" and timestamp and str(timestamp) != "nan":
+        if label in ["keep", "reject"] and timestamp and str(timestamp) != "nan":
+            rec[LABEL_COL] = label
             human_labeled.append(rec)
 
     print(f"Found {len(human_labeled)} human labeled records")
@@ -218,17 +204,20 @@ def merge_training_datasets(
     # Add all LLM records (map llm_label_openai to response_classification)
     for rec in llm_data:
         rec_copy = rec.copy()
-        # Map LLM label to standard field
+        # Map LLM label to binary field
         if "llm_label_openai" in rec_copy and not rec_copy.get(LABEL_COL):
             llm_label = rec_copy.get("llm_label_openai")
             normalized_label = normalize_label(llm_label)
-            if normalized_label:
+            if normalized_label in ["keep", "reject"]:
                 rec_copy[LABEL_COL] = normalized_label
-        combined_data.append(rec_copy)
+        # Ensure only binary labels
+        if rec_copy.get(LABEL_COL) in ["keep", "reject"]:
+            combined_data.append(rec_copy)
 
     # Add human labeled records
     for rec in human_labeled:
-        combined_data.append(rec.copy())
+        if rec.get(LABEL_COL) in ["keep", "reject"]:
+            combined_data.append(rec.copy())
 
     print(f"Combined dataset: {len(combined_data)} total records")
 
@@ -255,15 +244,18 @@ def merge_training_datasets(
             DATA_DIR / f"sl-cai_llama3_8b_train_combined_{timestamp}.json"
         )
 
-    # Write combined dataset
-    write_jsonl(output_file, combined_data)
+    # Write combined dataset as standard JSON array
+    import json
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        json.dump(combined_data, f, ensure_ascii=False, indent=2)
     print(f"Combined training dataset written to: {output_file}")
 
     return output_file
 
 
 def merge_human_labels(
-    human_file: str, master_file: Optional[str], dry_run: bool
+    human_file: str, assignment_file: Optional[str], dry_run: bool
 ) -> Optional[str]:
     # Load inputs
     human_records = read_records(human_file)
@@ -271,40 +263,33 @@ def merge_human_labels(
         print(f"No records found in human_labels file: {human_file}")
         return None
 
-    master_path = resolve_master_path(master_file)
-    master_records = load_master_records(master_path)
-    if not master_records:
-        print(f"No records found in master dataset: {master_path}")
+    assignment_path = resolve_assignment_path(assignment_file)
+    assignment_records = read_records(assignment_path)
+    if not assignment_records:
+        print(f"No records found in assignment dataset: {assignment_path}")
         return None
 
-    df_master = pd.DataFrame(master_records)
-    ensure_keys(df_master)
+    print(f"Total records in assignment before merge: {len(assignment_records)}")
 
-    # Build index for join - prefer row_key for Label Studio compatibility
+    df_assign = pd.DataFrame(assignment_records)
+    ensure_keys(df_assign)
+
+    # Build index for join by row_key
     key_col = ROW_KEY_COL
-    by_record = False
     index = {}
-    for i, row in df_master.iterrows():
+    for i, row in df_assign.iterrows():
         key = str(row[key_col]) if key_col in row and pd.notna(row[key_col]) else None
         if key:
             index[key] = i
 
-    # Iterate human records and apply
     applied = 0
     seen = 0
+
     for rec in human_records:
         seen += 1
-        # Determine join key
-        key_val = None
         data = rec.get("data") or {}
-        if by_record:
-            # Try to use record_id from rec or from nested data
-            key_val = rec.get(RECORD_ID_COL) or data.get(RECORD_ID_COL)
+        key_val = data.get(ROW_KEY_COL)
         if not key_val:
-            # First try to use existing row_key from data
-            key_val = data.get(ROW_KEY_COL)
-        if not key_val:
-            # Use row_key computed from revised_response
             text = None
             for c in (
                 SENTENCE_COL,
@@ -326,68 +311,108 @@ def merge_human_labels(
         if not label or not key_val:
             continue
 
+        # Always mark source as 'human' for these labels
         if key_val in index:
             ridx = index[key_val]
-            df_master.at[ridx, LABEL_COL] = label
-            df_master.at[ridx, LABEL_SOURCE_COL] = "human"
-            df_master.at[ridx, "human_labeled_timestamp"] = datetime.now().isoformat()
-            if annotator and ANNOTATOR_COL in df_master.columns:
-                df_master.at[ridx, ANNOTATOR_COL] = annotator
+            df_assign.at[ridx, LABEL_COL] = label
+            df_assign.at[ridx, LABEL_SOURCE_COL] = "human"
+            df_assign.at[ridx, "human_labeled_timestamp"] = datetime.now().isoformat()
+            if annotator and ANNOTATOR_COL in df_assign.columns:
+                df_assign.at[ridx, ANNOTATOR_COL] = annotator
             applied += 1
 
-    print(f"Human records scanned: {seen} | Applied: {applied}")
+    print(f"Human records scanned: {seen} | Applied: {applied} (updated: {applied})")
+    print(f"Total records in assignment after merge: {len(df_assign)}")
 
     if applied == 0:
         print("No labels applied. Nothing to save.")
         return None
 
     if dry_run:
-        print("Dry-run: changes not written.")
-        return None
+        print("✅ Dry-run completed: would apply changes shown above.")
+        return "dry-run-success"
 
-    # Save JSONL snapshot and update registry
+    # Save updated assignment file and create a timestamped backup
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = (
-        DATA_DIR / f"active_learning_assignment_llm_labeled_updated_{timestamp}.jsonl"
+    backup_path = (
+        DATA_DIR / f"sl-cai_llama3_8b_train_assignment_backup_{timestamp}.json"
     )
-    rows = cast(List[Dict[str, Any]], df_master.to_dict(orient="records"))
-    write_jsonl(out_path, rows)
-    print(f"Saved updated master JSONL: {out_path}")
 
-    if callable(_set_latest_labeled_dataset):
+    # Replace NaN values with None (which becomes null in JSON) to avoid invalid JSON
+    df_clean = df_assign.where(pd.notnull(df_assign), None)
+    rows = cast(List[Dict[str, Any]], df_clean.to_dict(orient="records"))
+
+    import json
+
+    with open(backup_path, "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False, indent=2)
+    print(f"Created backup: {backup_path}")
+
+    with open(assignment_path, "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False, indent=2)
+    print(f"Updated assignment file: {assignment_path}")
+
+    # Remove successfully labeled records from scoring file
+    scoring_file = Path("data/processed/step2/sl-cai_llama3_8b_train_scoring.json")
+    if scoring_file.exists() and applied > 0:
         try:
-            _set_latest_labeled_dataset(str(out_path))
-        except Exception:
-            pass
+            scoring_records = read_records(scoring_file)
+            print(f"Original scoring file size: {len(scoring_records)}")
 
-    return str(out_path)
+            # Get row keys of successfully labeled records
+            labeled_keys = set()
+            for _, row in df_assign.iterrows():
+                if row.get(LABEL_SOURCE_COL) == "human" and row.get(
+                    "human_labeled_timestamp"
+                ):
+                    labeled_keys.add(str(row.get(ROW_KEY_COL, "")))
+
+            # Remove labeled records from scoring file
+            updated_scoring = []
+            removed_count = 0
+            for record in scoring_records:
+                # Compute row key for this record
+                record_key = record.get(ROW_KEY_COL)
+                if not record_key and "revised_response" in record.get("data", {}):
+                    record_key = compute_row_key(
+                        str(record["data"]["revised_response"])
+                    )
+                elif not record_key and "revised_response" in record:
+                    record_key = compute_row_key(str(record["revised_response"]))
+
+                if str(record_key) not in labeled_keys:
+                    updated_scoring.append(record)
+                else:
+                    removed_count += 1
+
+            # Save updated scoring file
+            import json
+
+            with open(scoring_file, "w", encoding="utf-8") as f:
+                json.dump(updated_scoring, f, ensure_ascii=False, indent=2)
+
+            print(f"Removed {removed_count} labeled records from scoring file")
+            print(f"Updated scoring file size: {len(updated_scoring)}")
+
+        except Exception as e:
+            print(f"Warning: Could not update scoring file: {e}")
+
+    return str(assignment_path)
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Merge human JSON labels into master dataset (JSON-first)"
+        description="Merge human labels from Label Studio into train_assignment dataset"
     )
     p.add_argument(
         "--human_labels",
-        help="Path to human-labeled JSON/JSONL (Label Studio export)",
+        required=True,
+        help="Path to Label Studio export JSON file (REQUIRED)",
     )
     p.add_argument(
-        "--master_file",
+        "--train_assignment",
         default=None,
-        help="Path to master labeled dataset (defaults via registry or standard path)",
-    )
-    p.add_argument(
-        "--llm_file",
-        help="Path to LLM labeled dataset for training merge",
-    )
-    p.add_argument(
-        "--output_file",
-        help="Output path for merged training dataset",
-    )
-    p.add_argument(
-        "--merge_training",
-        action="store_true",
-        help="Merge LLM and human datasets into combined training set",
+        help="Path to assignment dataset to update (optional - defaults to canonical assignment file)",
     )
     p.add_argument(
         "--dry-run", action="store_true", help="Do not write output; preview only"
@@ -398,18 +423,19 @@ def parse_args() -> argparse.Namespace:
 def main():
     args = parse_args()
 
-    if args.merge_training:
-        if not args.llm_file or not args.human_labels:
-            print("Error: --merge_training requires --llm_file and --human_labels")
-            return
-        merge_training_datasets(
-            args.llm_file, args.human_labels, args.output_file, args.dry_run
-        )
+    print("=== Merging Label Studio Export into Assignment Dataset ===")
+    print(f"Label Studio file: {args.human_labels}")
+
+    result = merge_human_labels(args.human_labels, args.train_assignment, args.dry_run)
+
+    if result:
+        print("✅ Merge completed successfully!")
+        print("📊 Next step: Run training with: python phase1/4-embed_and_train.py")
+    elif result == "dry-run-success":
+        print("✅ Dry-run completed successfully!")
+        print("📊 Run without --dry-run to apply changes")
     else:
-        if not args.human_labels:
-            print("Error: --human_labels required for standard merge")
-            return
-        merge_human_labels(args.human_labels, args.master_file, args.dry_run)
+        print("❌ Merge failed or no changes applied")
 
 
 if __name__ == "__main__":

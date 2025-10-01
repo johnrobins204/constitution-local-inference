@@ -5,8 +5,7 @@ models/
 # Exclude processed data
 data/processed/
 data/embeddings/
-data/processed/sl-cai_llama3_8b_train.jsonl
-
+data/processed/step1/
 # Ignore Jupyter notebook checkpoints
 .ipynb_checkpoints/
 

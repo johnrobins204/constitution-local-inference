@@ -1,0 +1,21 @@
+{
+  "default_data_file": "data/processed/step2/sl-cai_llama3_8b_train_assignment.json",
+  "log_dir": "data/processed/step2",
+  "assignment_source_filter": "human",
+  "auto_save_interval": 10,
+  "prompt_max_chars": 500,
+  "initial_response_max_chars": 800,
+  "critique_max_chars": 600,
+  "revised_response_max_chars": 800,
+  "label_field": "constitutional_label",
+  "timestamp_field": "label_timestamp",
+  "session_prefix": "human_session",
+  "tool_version": "2a-human_label.py_v2.0",
+  "labeling_method": "human_keyboard_interface",
+  "text_fields": {
+    "prompt": "prompt",
+    "initial_response": "initial_response",
+    "critique": "critique",
+    "revised_response": "revised_response"
+  }
+}

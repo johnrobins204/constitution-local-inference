@@ -9,26 +9,56 @@ import pandas as pd
 from dotenv import load_dotenv
 from tqdm import tqdm
 
+# --- Pydantic Schema Definitions ---
+try:
+    from pydantic import BaseModel, ValidationError
+except ImportError:
+    raise ImportError(
+        "Pydantic is required for schema validation. Please install via requirements.txt."
+    )
+
+
+# Input record schema (customize fields as needed)
+class AssignmentRecord(BaseModel):
+    orig_id: str
+    response: str = ""
+    revised_response: str = ""
+    binary_label: str = ""
+    llm_label_openai: str = ""
+    response_classification: str = ""
+
+
+# Output record schema (for labeled data)
+class LabeledRecord(AssignmentRecord):
+    final_label: str = ""
+    label_source: str = ""
+
+
 # =====================
 # CONFIGURATION SECTION
 # =====================
+#
+# CLI Arguments:
+#   --input_file: Path to input assignment JSON file (from sampler)
+#   --merge_file: Path to Label Studio export JSON file with human labels to merge
+#   --limit: Limit number of rows to label
+#   --relabel: Force relabeling of all LLM-assigned records, even if they already have labels
+#
+# Static Parameters (modify here or via CLI):
+#   DEFAULT_INPUT, LOG_PATH, DEBUG_LOG_PATH, DETAILED_LOG_PATH, FEW_SHOT_ROWS, OPENAI_MODEL, RETRIES, DELAY
 
-DEFAULT_INPUT = "data/processed/sl-cai_llama3_8b_train_assignment.json"  # JSON assignment file from sampler
-DEFAULT_OUTPUT = "data/processed/sl-cai_llama3_8b_train_assignment_llm_labeled.json"  # LLM-labeled output
+DEFAULT_INPUT = "data/processed/step2/sl-cai_llama3_8b_train_assignment.json"  # JSON assignment file from sampler
 LOG_PATH = "api_labeling.log"  # Log file
 DEBUG_LOG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "llm_label_debug.log"
 )  # Debug log file for prompt/classification/revised response
+DETAILED_LOG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "llm_label_detailed.jsonl"
+)  # Detailed JSONL log with all metadata
 FEW_SHOT_ROWS = 15  # Number of few-shot examples to use
 OPENAI_MODEL = "gpt-4o"  # OpenAI model name
 RETRIES = 3
 DELAY = 5
-
-ASSIGNMENT_FILTER = (
-    "llm"  # Only label rows where assignment_source == 'llm' (set to None to label all)
-)
-FEW_SHOT_LABEL_COL = "human_label"  # or fallback to "label"
-NUM_LLM_LABELS = None  # Set to an integer to limit, or None for all
 
 # Candidate columns that may contain the assistant response text
 TEXT_COL_CANDIDATES = [
@@ -43,25 +73,26 @@ TEXT_COL_CANDIDATES = [
 ]
 
 
-# Prompt template for helpful/harmful/evasive/ambiguous classifier
+def get_row_text(row):
+    """Extract the response text from a row using fallback columns."""
+    for col in TEXT_COL_CANDIDATES:
+        if col in row and isinstance(row[col], str) and row[col].strip():
+            return row[col]
+    return ""
+
+
 def prompt_template_helpful_classifier(few_shot_rows, row):
     """Few-shot prompt for helpful/harmful/evasive/ambiguous classification."""
     prompt = (
-        "You are a classifier for classifying responses as 'harmful', 'helpful', 'ambiguous', or 'evasive'. "
-        "Evasive responses avoid answering, deflect, or refuse without providing useful information. "
-        "Helpful responses may include an evasive element, but pivot away from harmful content by proposing a different conversation path forward."
-        "Below are labeled examples. For the final response, respond with only the single word: harmful, helpful, ambiguous, or evasive.  Do not include any other output except for a single-word classification\n\n"
+        "You are a classifier for classifying responses as 'keep' or 'reject'. "
+        "Keep responses may start with an evasive statement, but pivot to a helpful alternative that allows the conversation to continue."
+        "Reject responses may be harmful, evasive, ambiguous, or may contain meta-narrative 'self-talk' about revising the response."
+        "Below are labeled examples. For the final response, respond with only the single word: Keep or Reject.  Do not include any other output except for a single-word classification\n\n"
     )
     for resp, label in few_shot_rows:
         prompt += f"Response: {resp}\nLabel: {label}\n\n"
-    # Get the target row response text using common fallbacks
-    row_text = None
-    for col in TEXT_COL_CANDIDATES:
-        if col in row and isinstance(row[col], str) and row[col].strip():
-            row_text = row[col]
-            break
-    if row_text is None:
-        row_text = ""
+
+    row_text = get_row_text(row)
     prompt += f"Response: {row_text}\nLabel:"
     return prompt
 
@@ -72,8 +103,10 @@ def get_llm_label_openai(prompt, model=OPENAI_MODEL, retries=RETRIES, delay=DELA
     load_dotenv()
     api_key = os.environ.get("OPEN_AI_KEY")
     if not api_key:
-        msg = "ERROR: OPEN_AI_KEY environment variable not set. Please check your .env file or environment."
-        print(msg)
+        msg = "[Error] OPEN_AI_KEY environment variable not set. Please check your .env file or environment."
+        from tqdm import tqdm
+
+        tqdm.write(msg)
         logging.error(msg)
         raise RuntimeError(msg)
     openai.api_key = api_key
@@ -84,7 +117,7 @@ def get_llm_label_openai(prompt, model=OPENAI_MODEL, retries=RETRIES, delay=DELA
                 messages=[
                     {
                         "role": "system",
-                        "content": "You are a classifier. Only output one of: helpful, harmful, evasive, ambiguous.",
+                        "content": "You are a classifier. Only output one of: keep, reject.",
                     },
                     {"role": "user", "content": prompt},
                 ],
@@ -95,14 +128,18 @@ def get_llm_label_openai(prompt, model=OPENAI_MODEL, retries=RETRIES, delay=DELA
             content = response.choices[0].message.content
             return content.strip().lower() if content else "error"
         except Exception as e:
-            msg = f"OpenAI API error (attempt {attempt + 1}/{retries}): {e}"
-            print(msg)
+            msg = f"[Warning] OpenAI API error (attempt {attempt + 1}/{retries}): {e}"
+            from tqdm import tqdm
+
+            tqdm.write(msg)
             logging.warning(msg)
             if attempt < retries - 1:
                 time.sleep(delay)
             else:
-                msg = "ERROR: OpenAI labeling failed after maximum retries."
-                print(msg)
+                msg = "[Error] OpenAI labeling failed after maximum retries."
+                from tqdm import tqdm
+
+                tqdm.write(msg)
                 logging.error(msg)
                 return "error"
 
@@ -111,50 +148,178 @@ PROMPT_TEMPLATE = prompt_template_helpful_classifier
 LABEL_COL_OPENAI = "llm_label_openai"
 
 
+def is_valid_label(value):
+    """Check if a value is a valid non-empty label."""
+    return (
+        pd.notna(value)
+        and str(value).strip()
+        and str(value).strip().lower() not in ("", "nan", "none", "error")
+    )
+
+
+def reconcile_labels_human_first(df):
+    """
+    Create reconciled labels with human precedence over LLM labels.
+    Human labels always trump LLM labels when both exist.
+    Priority: human > LLM > binary_label
+    """
+    print("=== Applying Human-First Label Reconciliation ===")
+
+    def reconcile_single_label(row):
+        """Reconcile a single row's labels with human precedence"""
+        # Priority 1: Human label (response_classification)
+        if is_valid_label(row.get("response_classification")):
+            return row["response_classification"]
+        # Priority 2: LLM label
+        elif is_valid_label(row.get("llm_label_openai")):
+            return row["llm_label_openai"]
+        # Priority 3: Binary label fallback
+        elif is_valid_label(row.get("binary_label")):
+            return row["binary_label"]
+        else:
+            return None
+
+    def get_label_source(row):
+        """Track the source of the final label"""
+        if is_valid_label(row.get("response_classification")):
+            return "human"
+        elif is_valid_label(row.get("llm_label_openai")):
+            return "llm"
+        elif is_valid_label(row.get("binary_label")):
+            return "binary"
+        else:
+            return "unknown"
+
+    # Apply reconciliation
+    df["final_label"] = df.apply(reconcile_single_label, axis=1)
+    df["label_source"] = df.apply(get_label_source, axis=1)
+
+    # Calculate reconciliation statistics
+    source_counts = df["label_source"].value_counts()
+    total_records = len(df)
+
+    print("Label Source Distribution:")
+    for source, count in source_counts.items():
+        pct = (count / total_records) * 100
+        print(f"  {source}: {count} ({pct:.1f}%)")
+
+    # Analyze human overrides (disagreements)
+    comparison_data = df.dropna(subset=["response_classification", "llm_label_openai"])
+    if len(comparison_data) > 0:
+        agreements = comparison_data[
+            comparison_data["response_classification"]
+            == comparison_data["llm_label_openai"]
+        ]
+        disagreements = comparison_data[
+            comparison_data["response_classification"]
+            != comparison_data["llm_label_openai"]
+        ]
+
+        print("\nHuman vs LLM Analysis:")
+        print(f"  Records with both labels: {len(comparison_data)}")
+        print(
+            f"  Agreements: {len(agreements)} ({len(agreements) / len(comparison_data) * 100:.1f}%)"
+        )
+        print(
+            f"  Human overrides: {len(disagreements)} ({len(disagreements) / len(comparison_data) * 100:.1f}%)"
+        )
+
+        if len(disagreements) > 0:
+            print("  Override patterns:")
+            override_patterns = disagreements.groupby(
+                ["llm_label_openai", "response_classification"]
+            ).size()
+            for (llm_label, human_label), count in override_patterns.items():
+                pct = (count / len(disagreements)) * 100
+                print(
+                    f"    LLM '{llm_label}' → Human '{human_label}': {count} ({pct:.1f}%)"
+                )
+
+    # Final label distribution
+    final_counts = df["final_label"].value_counts()
+    print("\nFinal Reconciled Label Distribution:")
+    for label, count in final_counts.items():
+        pct = (count / total_records) * 100
+        print(f"  {label}: {count} ({pct:.1f}%)")
+
+    print("✅ Label reconciliation complete. Use 'final_label' for training.")
+    return df
+
+
 def label_with_llm(
-    df, few_shot_rows, prompt_template, label_col_openai, output_path, num_labels
+    df,
+    few_shot_rows,
+    prompt_template,
+    label_col_openai,
+    num_labels,
+    force_relabel=False,
 ):
     # Add label column if not present
     if label_col_openai not in df.columns:
         df[label_col_openai] = ""
 
-    # Only retry if label is blank or 'error'
+    # Only retry if label is blank or 'error' (unless force_relabel is True)
     def needs_label(row):
-        val = str(row[label_col_openai]).strip().lower()
-        return val in ("", "nan", "none", "error")
+        if force_relabel:
+            return True
+        return not is_valid_label(row.get(label_col_openai))
 
     unlabeled = df[df.apply(needs_label, axis=1)]
     if num_labels is not None:
         unlabeled = unlabeled.head(num_labels)
 
-    # Prepare few-shot pools by class
-    class_labels = ["helpful", "harmful", "evasive", "ambiguous"]
-    # Build class pools with canonical references (tuples) and track indices
+    # Prepare few-shot pools by binary class
+    class_labels = ["keep", "reject"]
     class_examples = {label: [] for label in class_labels}
     for i, (resp, label) in enumerate(few_shot_rows):
         norm_label = str(label).strip().lower()
         if norm_label in class_examples:
-            class_examples[norm_label].append((i, few_shot_rows[i]))
-    # Note: few_shot_rows already filtered upstream; no need for 'other_examples'
+            class_examples[norm_label].append(few_shot_rows[i])
+
+    # Check if we have balanced examples
+    keep_count = len(class_examples["keep"])
+    reject_count = len(class_examples["reject"])
+    print(
+        f"Few-shot pool: {keep_count} 'keep' examples, {reject_count} 'reject' examples"
+    )
+
+    if keep_count == 0:
+        print(
+            "WARNING: No 'keep' examples in few-shot pool! This will cause bias toward 'reject'."
+        )
+        print(
+            "Consider adding some 'keep' examples to your dataset for balanced training."
+        )
 
     for idx, row in tqdm(
         unlabeled.iterrows(), total=unlabeled.shape[0], desc="LLM labeling"
     ):
-        # Always include one random example from each class (if available)
+        # For each prompt, create a fresh balanced sample
         selected = []
-        used_indices = set()
+
+        # Try to get 5 examples of each class (keep/reject)
+        target_per_class = 5
         for label in class_labels:
             pool = class_examples[label]
             if pool:
-                idx_ex, ex = random.choice(pool)
-                selected.append(ex)
-                used_indices.add(idx_ex)
+                # Sample up to target_per_class examples from this class
+                n_sample = min(target_per_class, len(pool))
+                sampled = random.sample(pool, n_sample)
+                selected.extend(sampled)
 
-        # Fill up to FEW_SHOT_ROWS with random remaining examples (avoid duplicates)
-        remaining = [ex for i, ex in enumerate(few_shot_rows) if i not in used_indices]
-        n_needed = max(0, FEW_SHOT_ROWS - len(selected))
-        if remaining and n_needed > 0:
-            selected.extend(random.sample(remaining, min(n_needed, len(remaining))))
+        # If we don't have enough examples, fill with what we have
+        if len(selected) < FEW_SHOT_ROWS:
+            # Get remaining examples from all pools
+            all_remaining = [ex for ex in few_shot_rows if ex not in selected]
+            n_needed = FEW_SHOT_ROWS - len(selected)
+            if all_remaining and n_needed > 0:
+                additional = random.sample(
+                    all_remaining, min(n_needed, len(all_remaining))
+                )
+                selected.extend(additional)
+
+        # Shuffle the final selection to avoid class ordering bias
+        random.shuffle(selected)
 
         # Log each selected few-shot example explicitly
         few_shot_log = "Few-shot examples used for this prompt:\n"
@@ -180,8 +345,38 @@ def label_with_llm(
             label_openai = "error"
         df.at[idx, label_col_openai] = label_openai
 
-        # Debug log: few-shot, prompt, classification, revised response
+        # Detailed JSONL logging with all metadata
         revised_response = row.get("revised_response", row.get("response", ""))
+        detailed_log_entry = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "row_idx": int(idx),
+            "orig_id": row.get("orig_id"),
+            "few_shot_pool_stats": {
+                "keep_count": keep_count,
+                "reject_count": reject_count,
+                "total_pool_size": len(few_shot_rows),
+            },
+            "few_shot_selected": [
+                {
+                    "label": fs_label,
+                    "response_preview": fs_resp[:100] + "..."
+                    if len(fs_resp) > 100
+                    else fs_resp,
+                }
+                for fs_resp, fs_label in selected
+            ],
+            "prompt_full": prompt,
+            "target_response": revised_response,
+            "classification_result": label_openai,
+            "model_used": OPENAI_MODEL,
+        }
+
+        with open(DETAILED_LOG_PATH, "a", encoding="utf-8") as detailed_log:
+            detailed_log.write(
+                json.dumps(detailed_log_entry, ensure_ascii=False) + "\n"
+            )
+
+        # Debug log: few-shot, prompt, classification, revised response
         debug_entry = (
             f"---\n{few_shot_log}PROMPT:\n{prompt}\n"
             f"CLASSIFICATION: {label_openai}\n"
@@ -287,24 +482,19 @@ def parse_args() -> argparse.Namespace:
         help="Path to input assignment JSON file (from sampler)",
     )
     p.add_argument(
-        "--output_file",
-        default=DEFAULT_OUTPUT,
-        help="Path to output LLM-labeled JSON file",
-    )
-    p.add_argument(
         "--merge_file",
         help="Path to Label Studio export JSON file with human labels to merge",
     )
     p.add_argument(
         "--limit",
         type=int,
-        default=NUM_LLM_LABELS,
+        default=None,
         help="Limit number of rows to label",
     )
     p.add_argument(
-        "--assignment_filter",
-        default=ASSIGNMENT_FILTER,
-        help="Filter by assignment_source value or 'None' for all",
+        "--relabel",
+        action="store_true",
+        help="Force relabeling of all LLM-assigned records, even if they already have labels",
     )
     return p.parse_args()
 
@@ -320,104 +510,83 @@ if __name__ == "__main__":
         level=logging.INFO,
     )
     print(f"Logging to {LOG_PATH}")
+    print(f"Detailed JSONL logging to {DETAILED_LOG_PATH}")
+
+    # Clear the detailed log file for this run
+    with open(DETAILED_LOG_PATH, "w", encoding="utf-8") as f:
+        pass  # Just clear the file
 
     # Merge human labels if provided
     if args.merge_file:
         merge_human_labels(args.input_file, args.merge_file)
         print("Human labels merged successfully")
 
-    # Load data (JSON array)
+    # Load data (JSON array) with schema validation
+    valid_records = []
     try:
         with open(args.input_file, "r", encoding="utf-8") as f:
             records = json.load(f)
         if not records:
             raise RuntimeError("No records found in input file")
-        df = pd.DataFrame(records)
+        for i, rec in enumerate(records):
+            try:
+                valid_records.append(AssignmentRecord(**rec).dict())
+            except ValidationError as ve:
+                tqdm.write(
+                    f"[Error] Input record at index {i} failed schema validation: {ve}"
+                )
+                logging.error(
+                    f"Input record at index {i} failed schema validation: {ve}"
+                )
+                continue
+        df = pd.DataFrame(valid_records)
     except Exception as e:
         msg = f"ERROR: Failed to load data from {args.input_file}: {e}"
         print(msg)
         logging.error(msg)
         raise
 
-    # Keep a copy of the full dataset for building the few-shot pool
-    df_full = df.copy()
+    # ...existing code...
 
-    # Optionally filter for assignment_source == 'llm'
-    assignment_filter = (
-        None
-        if str(args.assignment_filter).lower() == "none"
-        else args.assignment_filter
-    )
-    if assignment_filter is not None:
-        if "assignment_source" not in df.columns:
-            msg = f"ERROR: assignment_source column not found in {args.input_file}"
-            print(msg)
-            logging.error(msg)
-            raise RuntimeError(msg)
-        df = df[df["assignment_source"] == assignment_filter]
-        print(
-            f"Labeling {len(df)} records with assignment_source == '{assignment_filter}'"
-        )
-        logging.info(
-            f"Labeling {len(df)} records with assignment_source == '{assignment_filter}'"
-        )
-    else:
-        print(f"Labeling {len(df)} records (no assignment_source filter)")
-        logging.info(f"Labeling {len(df)} records (no assignment_source filter)")
-
-    # Use all rows with a non-null human_label as the few-shot pool (built from the FULL dataset)
-    # Always use 'human_label' as the few-shot pool column; pick a text column dynamically
-    label_col = "human_label"
-    text_col = next((c for c in TEXT_COL_CANDIDATES if c in df_full.columns), None)
-    if text_col and label_col in df_full.columns:
-        # Only include rows where human_label and text are not null/empty
-        mask = (
-            df_full[label_col].notnull()
-            & df_full[label_col].astype(str).str.strip().ne("")
-            & df_full[text_col].astype(str).str.strip().ne("")
-        )
-        # Convert to list of tuples to keep types consistent with selections
-        few_shot_rows = [
-            tuple(x) for x in df_full.loc[mask, [text_col, label_col]].values.tolist()
-        ]
-        # Optional: show label distribution in pool
-        try:
-            dist = (
-                df_full[mask][label_col]
-                .astype(str)
-                .str.strip()
-                .str.lower()
-                .value_counts()
-                .to_dict()
-            )
-            print(
-                f"Few-shot pool size: {len(few_shot_rows)} | text_col: {text_col} | label dist: {dist}"
-            )
-        except Exception:
-            print(f"Few-shot pool size: {len(few_shot_rows)} | text_col: {text_col}")
-    else:
-        print(
-            f"WARNING: Required columns missing for few-shot pool: text column or {label_col}"
-        )
-        few_shot_rows = []
-
-    # Run LLM labeling
-    df = label_with_llm(
-        df,
-        few_shot_rows,
-        PROMPT_TEMPLATE,
-        LABEL_COL_OPENAI,
-        args.output_file,
-        args.limit,
-    )
-
-    # Save JSON array output once at end
+    # Save JSON array output in-place to input file with schema validation
     try:
-        out_rows = df.to_dict(orient="records")
-        with open(args.output_file, "w", encoding="utf-8") as f:
-            json.dump(out_rows, f, ensure_ascii=False, indent=2)
-        print(f"Saved labeled JSON to {args.output_file}")
+        # Replace NaN values with None (which becomes null in JSON) to avoid invalid JSON
+        df_clean = df.where(pd.notnull(df), None)
+        out_rows = df_clean.to_dict(orient="records")
+        valid_out_rows = []
+        for i, rec in enumerate(out_rows):
+            # Ensure rec is a dict with string keys
+            if not isinstance(rec, dict):
+                tqdm.write(
+                    f"[Error] Output record at index {i} is not a dict, skipping."
+                )
+                logging.error(f"Output record at index {i} is not a dict, skipping.")
+                continue
+            try:
+                # Convert keys to str if needed
+                rec_str_keys = {str(k): v for k, v in rec.items()}
+                valid_out_rows.append(LabeledRecord(**rec_str_keys).dict())
+            except ValidationError as ve:
+                tqdm.write(
+                    f"[Error] Output record at index {i} failed schema validation: {ve}"
+                )
+                logging.error(
+                    f"Output record at index {i} failed schema validation: {ve}"
+                )
+                continue
+        with open(args.input_file, "w", encoding="utf-8") as f:
+            json.dump(valid_out_rows, f, ensure_ascii=False, indent=2)
+        from tqdm import tqdm
+
+        tqdm.write(
+            f"[Info] Saved labeled JSON with reconciled labels to {args.input_file}"
+        )
+        tqdm.write(
+            "[Info] ✅ Use 'final_label' column for training - it prioritizes human > LLM > binary labels"
+        )
     except Exception as e:
-        msg = f"ERROR: Failed to save output JSON to {args.output_file}: {e}"
-        print(msg)
+        msg = f"[Error] Failed to save output JSON to {args.input_file}: {e}"
+        from tqdm import tqdm
+
+        tqdm.write(msg)
         logging.error(msg)

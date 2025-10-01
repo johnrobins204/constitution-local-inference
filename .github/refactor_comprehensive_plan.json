@@ -1,0 +1,79 @@
+{
+  "refactor_plan": {
+    "error_handling_and_logging": {
+      "description": "Refactor all scripts to use tqdm.write for progress-safe output and prefix logs with context (e.g., [Error], [Info]). Ensure tracebacks are wrapped in log prefixes and batch operations skip invalid records with proper logging.",
+      "files": [
+        "phase1/0-local_infer_param_assessment.py",
+        "main.py",
+        "phase1/1-local_infer.py",
+        "phase1/3-llm_label_utils.py",
+        "phase1/5-active_learning_cycle.py"
+      ]
+    },
+    "cli_and_parameters": {
+      "description": "Standardize CLI argument parsing using argparse and document accepted arguments at the top of each script. Add comments/docstrings for static parameter modification.",
+      "files": [
+        "phase1/3-llm_label_utils.py",
+        "phase1/5-active_learning_cycle.py",
+        "phase1/0-local_infer_param_assessment.py",
+        "phase1/1-local_infer.py"
+      ]
+    },
+    "function_and_class_naming": {
+      "description": "Audit and update all functions to use snake_case and action verb prefixes. Ensure private helpers use underscore prefix and all classes use PascalCase.",
+      "files": [
+        "phase1/0-local_infer_param_assessment.py",
+        "phase1/1-local_infer.py",
+        "phase1/3-llm_label_utils.py",
+        "main.py"
+      ]
+    },
+    "schema_validation": {
+      "description": "Ensure all input/output records are validated using Pydantic or BaseSchema, with errors logged and skipped (not aborted).",
+      "files": [
+        "phase1/1-local_infer.py",
+        "phase1/0-local_infer_param_assessment.py",
+        "phase1/3-llm_label_utils.py"
+      ]
+    },
+    "logging_format": {
+      "description": "Refactor all print/tqdm.write statements to include context prefixes (e.g., [Spot Check], [Error]).",
+      "files": [
+        "phase1/0-local_infer_param_assessment.py",
+        "main.py",
+        "phase1/1-local_infer.py",
+        "phase1/3-llm_label_utils.py"
+      ]
+    },
+    "testing_patterns": {
+      "description": "Add inline test cases under if __name__ == '__main__' for all validation scripts, following the quick_check.py pattern.",
+      "files": [
+        "scripts/quick_check.py",
+        "phase1/3-llm_label_utils.py",
+        "phase1/0-local_infer_param_assessment.py"
+      ]
+    },
+    "threading_and_concurrency": {
+      "description": "Audit all threaded/background code for proper exception handling and use of locks for shared state.",
+      "files": ["phase1/1-local_infer.py"]
+    },
+    "documentation": {
+      "description": "Add docstrings to all scripts and major functions describing purpose, inputs, outputs, and usage.",
+      "files": [
+        "phase1/0-local_infer_param_assessment.py",
+        "phase1/1-local_infer.py",
+        "phase1/3-llm_label_utils.py",
+        "main.py",
+        "scripts/quick_check.py"
+      ]
+    },
+    "data_versioning": {
+      "description": "Audit all scripts to confirm outputs are versioned and never overwrite raw data.",
+      "files": [
+        "phase1/0-local_infer_param_assessment.py",
+        "phase1/1-local_infer.py",
+        "phase1/3-llm_label_utils.py"
+      ]
+    }
+  }
+}

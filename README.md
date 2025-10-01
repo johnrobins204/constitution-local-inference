@@ -46,7 +46,7 @@ python main.py --script scripts/quick_check.py
 ```
 
 **Expected output:** 
-- Smoke test: ~50 examples in `data/processed/sl-cai_llama3_8b_train.jsonl`
+- Smoke test: ~50 examples in `data/processed/step1/sl-cai_llama3_8b_train.jsonl`
 - Short run: ~5,000 examples 
 - Production run: ~50,000 examples
 
@@ -345,7 +345,7 @@ Note: Output data from the pipeline will be saved to the `data/processed/` direc
 
 ## 📊 Example Output
 
-**data/processed/sl-cai_llama3_8b_train.jsonl (Single Record)**
+**data/processed/step1/sl-cai_llama3_8b_train.jsonl (Single Record)**
 
 Each line in the output file is a self-contained JSON object with detailed metadata and the full conversational data.
 

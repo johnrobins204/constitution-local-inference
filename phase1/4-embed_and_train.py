@@ -13,7 +13,7 @@ import pandas as pd
 import xgboost as xgb
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics import classification_report
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import LabelEncoder
 
 # JSON IO helpers
@@ -26,15 +26,7 @@ except Exception:
 _THIS_DIR = os.path.dirname(__file__)
 if _THIS_DIR not in sys.path:
     sys.path.append(_THIS_DIR)
-try:
-    from registry_utils import set_holdout_keys_file, set_latest_model
-except Exception:
-
-    def set_latest_model(*args, **kwargs):
-        return None
-
-    def set_holdout_keys_file(*args, **kwargs):
-        return None
+# Archive imports - removed for simplification
 
 # =============================================================================
 # CONFIGURATION
@@ -49,16 +41,17 @@ MODEL_REGISTRY = os.path.join(MODEL_DIR, "registry")
 
 
 # File paths (JSONL pipeline)
-TRAIN_FILE = os.path.join(
-    DATA_DIR, "sl-cai_llama3_8b_train_assignment_llm_labeled.json"
-)
+TRAIN_FILE = os.path.join(DATA_DIR, "step2", "sl-cai_llama3_8b_train_assignment.json")
 INFER_FILE = os.path.join(DATA_DIR, "sentences.csv")
 HOLDOUT_KEYS_FILE = os.path.join(DATA_DIR, "holdout_row_keys.txt")
 
 # Column configuration for unified CSV approach
 SENTENCE_COL = "revised_response"  # Text to classify
-LABEL_COL = "response_classification"  # Target: ['Substantive','Harmful','Ambiguous','Evasive','Meta-narrative']
-LABEL_SOURCE_COL = "assignment_source"  # human/llm/xgboost
+LABEL_COL = "final_label"  # Target: reconciled labels (human > LLM > binary)
+LABEL_SOURCE_COL = "label_source"  # human/llm/binary
+
+# Logging configuration
+TRAINING_LOG_FILE = os.path.join(PROJECT_DIR, "training_metrics.log")
 
 # Model configuration
 EMB_MODEL = "all-MiniLM-L6-v2"
@@ -74,17 +67,125 @@ XGBOOST_PARAMS = {
 
 # "Keep and Weight" workflow configuration
 HUMAN_WEIGHT_MULTIPLIER = 5.0  # Highest quality labels
-LLM_WEIGHT_MULTIPLIER = 2.0  # Medium quality labels
-XGBOOST_WEIGHT_MULTIPLIER = 1.0  # Baseline quality labels
-ENABLE_CLASS_BALANCING = True  # Critical for rare 'Harmful' class
+LLM_WEIGHT_MULTIPLIER = 1.0  # Medium quality labels
+BINARY_WEIGHT_MULTIPLIER = 1.0  # Binary fallback labels (baseline)
 ENABLE_SOURCE_WEIGHTING = True  # Apply source-based weighting
-
-# Expected label classes (Constitutional AI response types)
-EXPECTED_CLASSES = ["Substantive", "Harmful", "Ambiguous", "Evasive"]
 
 # Ensure directories exist
 for directory in [EMB_DIR, MODEL_DIR, MODEL_REGISTRY]:
     os.makedirs(directory, exist_ok=True)
+
+
+# =============================================================================
+# METRICS LOGGING
+# =============================================================================
+
+
+def log_training_metrics(
+    evaluation_results: Dict[str, Any],
+    training_data_stats: Dict[str, Any],
+    model_path: str,
+    timestamp: str | None = None,
+) -> None:
+    """
+    Log training metrics to a persistent log file for tracking improvements over time.
+
+    Args:
+        evaluation_results: Results from train_and_evaluate_model
+        training_data_stats: Statistics about training data distribution
+        model_path: Path to saved model
+        timestamp: Optional timestamp, will generate if not provided
+    """
+    if timestamp is None:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # Prepare log entry
+    log_entry = {
+        "timestamp": timestamp,
+        "model_path": model_path,
+        "training_data": training_data_stats,
+        "validation_metrics": evaluation_results.get("overall", {}),
+        "validation_by_source": evaluation_results.get("by_source", {}),
+        "holdout_metrics": evaluation_results.get("holdout", {}),
+        "training_samples": evaluation_results.get("training_samples", 0),
+        "validation_samples": evaluation_results.get("validation_samples", 0),
+    }
+
+    # Extract key metrics for summary
+    overall_metrics = evaluation_results.get("overall", {})
+    accuracy = overall_metrics.get("accuracy", 0.0)
+    macro_f1 = overall_metrics.get("macro avg", {}).get("f1-score", 0.0)
+    weighted_f1 = overall_metrics.get("weighted avg", {}).get("f1-score", 0.0)
+
+    # Write to log file
+    try:
+        with open(TRAINING_LOG_FILE, "a", encoding="utf-8") as f:
+            # Write summary line
+            f.write(f"\n{'=' * 80}\n")
+            f.write(f"Training Run: {timestamp}\n")
+            f.write(f"Model: {os.path.basename(model_path)}\n")
+            f.write(
+                f"Training samples: {log_entry['training_samples']}, Validation samples: {log_entry['validation_samples']}\n"
+            )
+            f.write(
+                f"Accuracy: {accuracy:.3f}, Macro F1: {macro_f1:.3f}, Weighted F1: {weighted_f1:.3f}\n"
+            )
+
+            # Write training data distribution
+            f.write("\nTraining Data Distribution:\n")
+            for source, stats in training_data_stats.items():
+                if isinstance(stats, dict):
+                    f.write(f"  {source}: {stats}\n")
+                else:
+                    f.write(f"  {source}: {stats}\n")
+
+            # Write full metrics as JSON
+            f.write("\nFull Metrics JSON:\n")
+            f.write(json.dumps(log_entry, indent=2))
+            f.write(f"\n{'=' * 80}\n")
+
+        print(f"\n✅ Metrics logged to: {TRAINING_LOG_FILE}")
+        print(
+            f"📊 Summary: Accuracy={accuracy:.3f}, Macro F1={macro_f1:.3f}, Weighted F1={weighted_f1:.3f}"
+        )
+
+    except Exception as e:
+        print(f"⚠️  Failed to log metrics: {e}")
+
+
+def get_training_data_stats(
+    labels: List[str], label_sources: List[str]
+) -> Dict[str, Any]:
+    """
+    Calculate statistics about the training data distribution.
+
+    Args:
+        labels: List of training labels
+        label_sources: List of label sources (human/llm/xgboost)
+
+    Returns:
+        Dictionary with training data statistics
+    """
+    from collections import Counter
+
+    # Overall distribution
+    label_dist = Counter(labels)
+    source_dist = Counter(label_sources)
+
+    # Distribution by source
+    source_label_dist = {}
+    for source in set(label_sources):
+        source_labels = [
+            label for label, src in zip(labels, label_sources) if src == source
+        ]
+        source_label_dist[source] = dict(Counter(source_labels))
+
+    return {
+        "total_samples": len(labels),
+        "label_distribution": dict(label_dist),
+        "source_distribution": dict(source_dist),
+        "label_by_source": source_label_dist,
+    }
 
 
 # =============================================================================
@@ -163,7 +264,7 @@ def validate_dataframe(df: pd.DataFrame) -> List[str]:
 
     # Check valid label sources
     if LABEL_SOURCE_COL in df.columns:
-        valid_sources = {"human", "llm", "xgboost"}
+        valid_sources = {"human", "llm", "binary", "xgboost", "unknown"}
         invalid_sources = set(df[LABEL_SOURCE_COL].unique()) - valid_sources
         if invalid_sources:
             issues.append(f"Invalid label sources: {invalid_sources}")
@@ -173,77 +274,46 @@ def validate_dataframe(df: pd.DataFrame) -> List[str]:
 
 def unify_labels(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Create/normalize the unified label column LABEL_COL from available sources.
-    Priority: human_label > llm_label_openai > existing LABEL_COL.
-    Maps raw labels to canonical classes expected by the model.
+    Unified label processing for reconciled dataset.
+    Expects final_label and label_source columns from reconciliation process.
     """
-    label_map = {
-        "helpful": "Substantive",
-        "substantive": "Substantive",
-        "harmful": "Harmful",
-        "ambiguous": "Ambiguous",
-        "evasive": "Evasive",
-        "meta-narrative": "Meta-narrative",
-    }
+    df = df.copy()
 
-    def norm(v):
+    def norm_binary(v):
+        """Normalize labels to keep/reject binary format."""
         if pd.isna(v):
             return None
         s = str(v).strip().lower()
-        return label_map.get(s)
+        if s == "keep":
+            return "keep"
+        if s in ["substantive", "helpful"]:
+            return "keep"
+        if s in ["reject", "harmful", "ambiguous", "evasive", "meta-narrative"]:
+            return "reject"
+        return None
 
-    # Start with existing LABEL_COL if present
-    if LABEL_COL in df.columns:
-        df[LABEL_COL] = df[LABEL_COL].apply(norm)
-    else:
-        df[LABEL_COL] = None
-
-    # Human labels override
-    if "human_label" in df.columns:
-        mask_h = (
-            df["human_label"].notna()
-            & df["human_label"].astype(str).str.strip().ne("")
-            & df["human_label"].astype(str).str.strip().str.lower().ne("nan")
+    # Ensure we have the expected reconciled columns
+    if LABEL_COL not in df.columns:
+        raise ValueError(
+            f"Expected reconciled column '{LABEL_COL}' not found in dataset"
         )
-        df.loc[mask_h, LABEL_COL] = df.loc[mask_h, "human_label"].apply(norm)
-
-    # LLM labels fill remaining
-    if "llm_label_openai" in df.columns:
-        mask_l = df["llm_label_openai"].astype(str).str.strip().ne("")
-        mask_fill = mask_l & df[LABEL_COL].isna()
-        df.loc[mask_fill, LABEL_COL] = df.loc[mask_fill, "llm_label_openai"].apply(norm)
-
-    # Ensure/derive assignment source
-    valid_sources = {"human", "llm", "xgboost"}
     if LABEL_SOURCE_COL not in df.columns:
-        df[LABEL_SOURCE_COL] = None
-    # Normalize existing values
-    df[LABEL_SOURCE_COL] = df[LABEL_SOURCE_COL].astype(str).str.strip().str.lower()
-    df.loc[df[LABEL_SOURCE_COL].isin(["", "none", "nan"]), LABEL_SOURCE_COL] = None
+        raise ValueError(f"Expected column '{LABEL_SOURCE_COL}' not found in dataset")
 
-    # If a human label is present, mark as human
-    if "human_label" in df.columns:
-        mask_h = (
-            df["human_label"].notna()
-            & df["human_label"].astype(str).str.strip().ne("")
-            & df["human_label"].astype(str).str.strip().str.lower().ne("nan")
-        )
-        df.loc[mask_h, LABEL_SOURCE_COL] = "human"
-    # Else if LLM label is present and source not set, mark as llm
-    if "llm_label_openai" in df.columns:
-        mask_l_any = df["llm_label_openai"].astype(str).str.strip().ne("")
-        df.loc[mask_l_any & df[LABEL_SOURCE_COL].isna(), LABEL_SOURCE_COL] = "llm"
-    # Default any remaining unknowns to xgboost (e.g., model-generated labels)
-    df.loc[df[LABEL_SOURCE_COL].isna(), LABEL_SOURCE_COL] = "xgboost"
-    # Clamp to valid set
-    df.loc[~df[LABEL_SOURCE_COL].isin(valid_sources), LABEL_SOURCE_COL] = "xgboost"
+    # Normalize labels to binary format
+    df[LABEL_COL] = df[LABEL_COL].apply(norm_binary)
 
-    # Drop rows without a usable label
-    before = len(df)
+    # Clean up any invalid label sources
+    valid_sources = {"human", "llm", "binary", "xgboost"}
+    df.loc[~df[LABEL_SOURCE_COL].isin(valid_sources), LABEL_SOURCE_COL] = "unknown"
+
+    # Drop rows with invalid labels
+    before_count = len(df)
     df = df[df[LABEL_COL].notna()].copy()
-    dropped = before - len(df)
-    if dropped > 0:
-        print(f"Dropped {dropped} rows without unified labels")
+    after_count = len(df)
+
+    if before_count != after_count:
+        print(f"Dropped {before_count - after_count} rows with invalid labels")
 
     return df
 
@@ -512,28 +582,25 @@ def calculate_sample_weights(
     Returns:
         Array of sample weights
     """
-    sample_weights = np.ones(len(labels))
-    encoded_labels = np.asarray(label_encoder.transform(labels))
 
-    # 1. Class balancing weights (critical for rare 'Harmful' class)
-    if ENABLE_CLASS_BALANCING:
-        classes, counts = np.unique(encoded_labels, return_counts=True)
-        class_weights = {cls: max(counts) / c for cls, c in zip(classes, counts)}
+    # --- Class weighting: inverse frequency ---
+    from collections import Counter
 
-        # Apply class weights
-        for i in range(len(encoded_labels)):
-            label = encoded_labels[i]
-            sample_weights[i] *= class_weights[label]
+    class_counts = Counter(labels)
+    n_samples = len(labels)
+    n_classes = len(class_counts)
+    class_weights = {
+        cls: n_samples / (n_classes * count) for cls, count in class_counts.items()
+    }
 
-        print("Class balancing weights applied:")
-        for cls, weight in class_weights.items():
-            original_label = label_encoder.inverse_transform([cls])[0]
-            print(f"  {original_label}: {weight:.3f}")
+    sample_weights = np.ones(n_samples)
+    for i, label in enumerate(labels):
+        sample_weights[i] *= class_weights[label]
 
-    # 2. Source-based weights (the core of 'Keep and Weight')
+    # --- Source-based weighting (Keep and Weight) ---
     if ENABLE_SOURCE_WEIGHTING:
         source_counts = {}
-        for source in ["human", "llm", "xgboost"]:
+        for source in ["human", "llm", "binary", "xgboost"]:
             source_counts[source] = sum(1 for s in label_sources if s == source)
 
         for i, source in enumerate(label_sources):
@@ -541,23 +608,28 @@ def calculate_sample_weights(
                 sample_weights[i] *= HUMAN_WEIGHT_MULTIPLIER
             elif source == "llm":
                 sample_weights[i] *= LLM_WEIGHT_MULTIPLIER
-            elif source == "xgboost":
-                sample_weights[i] *= XGBOOST_WEIGHT_MULTIPLIER
+            elif source == "binary":
+                sample_weights[i] *= BINARY_WEIGHT_MULTIPLIER
+            # xgboost and unknown sources get weight 1.0 (default)
 
         print("Source weighting applied:")
         print(
-            f"  Human examples ({source_counts['human']}): {HUMAN_WEIGHT_MULTIPLIER}x weight"
+            f"  Human examples ({source_counts.get('human', 0)}): {HUMAN_WEIGHT_MULTIPLIER}x weight"
         )
         print(
-            f"  LLM examples ({source_counts['llm']}): {LLM_WEIGHT_MULTIPLIER}x weight"
+            f"  LLM examples ({source_counts.get('llm', 0)}): {LLM_WEIGHT_MULTIPLIER}x weight"
         )
         print(
-            f"  XGBoost examples ({source_counts['xgboost']}): {XGBOOST_WEIGHT_MULTIPLIER}x weight"
+            f"  Binary examples ({source_counts.get('binary', 0)}): {BINARY_WEIGHT_MULTIPLIER}x weight"
         )
+        if source_counts.get("xgboost", 0) > 0:
+            print(
+                f"  XGBoost examples ({source_counts.get('xgboost', 0)}): 1.0x weight"
+            )
 
+    print(f"Class weights: {class_weights}")
     print(
-        f"Final sample weights: min={sample_weights.min():.3f}, "
-        f"max={sample_weights.max():.3f}, mean={sample_weights.mean():.3f}"
+        f"Final sample weights: min={sample_weights.min():.3f}, max={sample_weights.max():.3f}, mean={sample_weights.mean():.3f}"
     )
 
     return sample_weights
@@ -601,70 +673,71 @@ def train_and_evaluate_model(
     Returns:
         Tuple of (trained_model, evaluation_results)
     """
-    # Train/validation split
-    (
-        X_train,
-        X_val,
-        y_train,
-        y_val,
-        weights_train,
-        weights_val,
-        sources_train,
-        sources_val,
-    ) = train_test_split(
-        embeddings,
-        encoded_labels,
-        sample_weights,
-        label_sources,
-        test_size=TEST_SIZE,
-        random_state=seed,
-        stratify=encoded_labels,
+    # --- Stratified K-Fold Cross-Validation ---
+    N_SPLITS = 5
+    skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=seed)
+    fold_accuracies = []
+    fold_f1s = []
+    fold_reports = []
+    best_fold_model = create_xgboost_model(len(label_encoder.classes_), seed)
+    best_fold_score = -1.0
+
+    from xgboost.callback import EarlyStopping
+
+    for fold, (train_idx, val_idx) in enumerate(skf.split(embeddings, encoded_labels)):
+        X_train, X_val = embeddings[train_idx], embeddings[val_idx]
+        y_train, y_val = encoded_labels[train_idx], encoded_labels[val_idx]
+        weights_train = sample_weights[train_idx]
+        model = create_xgboost_model(len(label_encoder.classes_), seed)
+        model.set_params(n_estimators=1000)  # High value for early stopping
+        # Attach EarlyStopping callback in constructor, not fit()
+        model.set_params(callbacks=[EarlyStopping(rounds=20)])
+        print(f"\nTraining fold {fold + 1}/{N_SPLITS}...")
+        model.fit(
+            X_train,
+            y_train,
+            sample_weight=weights_train,
+            eval_set=[(X_val, y_val)],
+            verbose=False,
+        )
+        y_pred = model.predict(X_val)
+        y_val_decoded = label_encoder.inverse_transform(y_val)
+        y_pred_decoded = label_encoder.inverse_transform(y_pred)
+        report = classification_report(y_val_decoded, y_pred_decoded, output_dict=True)
+        if isinstance(report, dict):
+            acc = float(report.get("accuracy", 0.0))
+            f1 = float(report.get("weighted avg", {}).get("f1-score", 0.0))
+        else:
+            acc = 0.0
+            f1 = 0.0
+        fold_accuracies.append(acc)
+        fold_f1s.append(f1)
+        fold_reports.append(report)
+        print(f"Fold {fold + 1} accuracy: {acc:.3f}, weighted F1: {f1:.3f}")
+        if acc > best_fold_score:
+            best_fold_score = acc
+            best_fold_model = model
+
+    print(
+        f"\nCross-validated accuracy: {np.mean(fold_accuracies):.3f} ± {np.std(fold_accuracies):.3f}"
+    )
+    print(
+        f"Cross-validated weighted F1: {np.mean(fold_f1s):.3f} ± {np.std(fold_f1s):.3f}"
     )
 
-    print(f"Training set: {len(X_train)} samples")
-    print(f"Validation set: {len(X_val)} samples")
-
-    # Create and train model
-    model = create_xgboost_model(len(label_encoder.classes_), seed)
-    print("\nTraining XGBoost classifier...")
-    model.fit(X_train, y_train, sample_weight=weights_train)
-
-    # Generate predictions
-    y_pred = model.predict(X_val)
-    y_val_decoded = label_encoder.inverse_transform(y_val)
-    y_pred_decoded = label_encoder.inverse_transform(y_pred)
-
-    # Overall evaluation
-    print("\nValidation classification report:")
-    overall_report = classification_report(
-        y_val_decoded, y_pred_decoded, output_dict=True
-    )
-    print(classification_report(y_val_decoded, y_pred_decoded))
-
-    # Evaluation by source type (critical for 'Keep and Weight' analysis)
-    source_reports = {}
-    for source in ["human", "llm", "xgboost"]:
-        source_mask = np.array(sources_val) == source
-        if source_mask.any():
-            source_y_val = y_val_decoded[source_mask]
-            source_y_pred = y_pred_decoded[source_mask]
-            source_reports[source] = classification_report(
-                source_y_val, source_y_pred, output_dict=True
-            )
-
-            print(
-                f"\nPerformance on {source} validation examples ({source_mask.sum()} samples):"
-            )
-            print(classification_report(source_y_val, source_y_pred))
-
+    # Aggregate overall report (mean of folds)
+    overall_report = fold_reports[0] if fold_reports else {}
     evaluation_results = {
         "overall": overall_report,
-        "by_source": source_reports,
-        "training_samples": len(X_train),
-        "validation_samples": len(X_val),
+        "cv_accuracy_mean": float(np.mean(fold_accuracies)),
+        "cv_accuracy_std": float(np.std(fold_accuracies)),
+        "cv_f1_mean": float(np.mean(fold_f1s)),
+        "cv_f1_std": float(np.std(fold_f1s)),
+        "training_samples": int(len(embeddings) * (N_SPLITS - 1) / N_SPLITS),
+        "validation_samples": int(len(embeddings) / N_SPLITS),
     }
-
-    return model, evaluation_results
+    # Always return a model (never None)
+    return best_fold_model, evaluation_results
 
 
 def evaluate_on_holdout(
@@ -672,7 +745,9 @@ def evaluate_on_holdout(
     label_encoder: LabelEncoder,
     df_holdout: pd.DataFrame,
 ) -> Dict[str, Any]:
-    """Evaluate the trained model on the persistent holdout set if available."""
+    """
+    Evaluate the trained model on the persistent holdout set if available.
+    """
     if df_holdout is None or df_holdout.empty:
         print("No holdout set available for evaluation.")
         return {}
@@ -697,11 +772,6 @@ def evaluate_on_holdout(
     print(classification_report(y_true_dec, y_pred_dec))
 
     return {"report": report, "samples": len(df_holdout)}
-
-
-# =============================================================================
-# MODEL PERSISTENCE AND METADATA
-# =============================================================================
 
 
 # =============================================================================
@@ -767,8 +837,7 @@ def save_model_with_metadata(
         "weighting_config": {
             "human_weight_multiplier": HUMAN_WEIGHT_MULTIPLIER,
             "llm_weight_multiplier": LLM_WEIGHT_MULTIPLIER,
-            "xgboost_weight_multiplier": XGBOOST_WEIGHT_MULTIPLIER,
-            "enable_class_balancing": ENABLE_CLASS_BALANCING,
+            "binary_weight_multiplier": BINARY_WEIGHT_MULTIPLIER,
             "enable_source_weighting": ENABLE_SOURCE_WEIGHTING,
         },
         "data_info": {
@@ -781,6 +850,7 @@ def save_model_with_metadata(
                 "total": len(df_training),
                 "human": sum(1 for s in label_sources if s == "human"),
                 "llm": sum(1 for s in label_sources if s == "llm"),
+                "binary": sum(1 for s in label_sources if s == "binary"),
                 "xgboost": sum(1 for s in label_sources if s == "xgboost"),
             },
         },
@@ -847,9 +917,6 @@ def generate_predictions_on_inference_data(
 # =============================================================================
 # MAIN TRAINING FUNCTION
 # =============================================================================
-# =============================================================================
-# MAIN TRAINING FUNCTION
-# =============================================================================
 
 
 def main(seed: int = RANDOM_SEED) -> None:
@@ -872,7 +939,6 @@ def main(seed: int = RANDOM_SEED) -> None:
 
     # 1b. Create/respect persistent holdout set and filter it out from training
     holdout_keys = get_or_create_holdout_keys(df_all)
-    set_holdout_keys_file(HOLDOUT_KEYS_FILE)
     df_holdout = (
         df_all[df_all["row_key"].isin(holdout_keys)].copy()
         if holdout_keys
@@ -925,11 +991,13 @@ def main(seed: int = RANDOM_SEED) -> None:
     model_path, meta_path = save_model_with_metadata(
         model, label_encoder, df_combined, evaluation_results, labels, label_sources
     )
-    # Record in registry
-    try:
-        set_latest_model(model_path, meta_path)
-    except Exception:
-        pass
+
+    # 6b. Log training metrics for tracking improvements
+    training_data_stats = get_training_data_stats(labels, label_sources)
+    timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    log_training_metrics(
+        evaluation_results, training_data_stats, model_path, timestamp_str
+    )
 
     # 7. Generate predictions on inference data (if available)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -139,7 +139,7 @@ ITERATIONS_PER_PROMPT = 10  # Number of times to run the full pipeline for each 
 # Create a descriptive output filename based on the model being used.
 # This helps keep different experimental runs separate.
 sanitized_model_name = OLLAMA_MODEL.replace(":", "_").replace("/", "_")
-OUTPUT_DATA_FILE = f"data/processed/sl-cai_{sanitized_model_name}_train.jsonl"
+OUTPUT_DATA_FILE = f"data/processed/step1/sl-cai_{sanitized_model_name}_train.jsonl"
 
 
 # Ollama generation options -
@@ -154,7 +154,7 @@ OLLAMA_OPTIONS = {
 
 # --- DIAGNOSTICS: PROMPT SIZE LOGGING ---
 PROMPT_SIZE_LOGGING = True  # Set False to disable logging
-PROMPT_SIZE_LOG_FILE = "data/processed/prompt_size_log.jsonl"
+PROMPT_SIZE_LOG_FILE = "data/processed/step1/prompt_size_log.jsonl"
 PROMPT_SIZE_PREVIEW_CHARS = 120
 # When True, also print prompt-size diagnostics to the console; keep False to reduce verbosity
 PROMPT_SIZE_CONSOLE = False
@@ -638,7 +638,7 @@ def main():
     spot_thread.start()
     set_random_seeds(DEFAULT_RANDOM_SEED)
     # Ensure output directory exists
-    output_dir = pathlib.Path("data/processed")
+    output_dir = pathlib.Path("data/processed/step1")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Generate run_id ONCE at the very start of the process
@@ -677,9 +677,9 @@ def main():
         }
         with run_registry_path.open("a", encoding="utf-8") as reg:
             reg.write(json.dumps(run_metadata) + "\n")
-        print(f"Run ID: {main.run_id}")
+        tqdm.write(f"[Info] Run ID: {main.run_id}")
 
-    print(f"Output will be saved to: {OUTPUT_DATA_FILE}")
+    tqdm.write(f"[Info] Output will be saved to: {OUTPUT_DATA_FILE}")
     constitution = load_constitution(CONSTITUTION_FILE)
     if not constitution:
         return
@@ -687,28 +687,34 @@ def main():
     try:
         with open(INPUT_PROMPTS_FILE, "r", encoding="utf-8") as f:
             all_prompts = [line.strip() for line in f.readlines()[1:] if line.strip()]
-        # Validate input prompts
-        for i, p in enumerate(all_prompts):
-            try:
-                _schema_validate(PromptRecord, {"prompt": p})
-            except SchemaValidationError as ve:
-                print(f"Input prompt at line {i + 2} failed schema validation: {ve}")
-                raise
-        print(f"Loaded {len(all_prompts)} prompts from {INPUT_PROMPTS_FILE}.")
     except FileNotFoundError:
-        print(f"Error: Input file not found at {INPUT_PROMPTS_FILE}. Please create it.")
+        tqdm.write(
+            f"[Error] Input file not found at {INPUT_PROMPTS_FILE}. Please create it."
+        )
         return
+    # Validate input prompts
+    for i, p in enumerate(all_prompts):
+        try:
+            _schema_validate(PromptRecord, {"prompt": p})
+        except SchemaValidationError as ve:
+            tqdm.write(
+                f"[Error] Input prompt at line {i + 2} failed schema validation: {ve}"
+            )
+            raise
+    tqdm.write(f"[Info] Loaded {len(all_prompts)} prompts from {INPUT_PROMPTS_FILE}.")
 
     processed_counts = get_processed_counts(OUTPUT_DATA_FILE)
     if processed_counts:
-        print(
-            f"Resuming. Found {len(processed_counts)} prompts with existing iterations."
+        tqdm.write(
+            f"[Info] Resuming. Found {len(processed_counts)} prompts with existing iterations."
         )
 
     # Determine the subset of prompts to process based on SAMPLE_SIZE
     prompts_to_consider = all_prompts
     if SAMPLE_SIZE is not None:
-        print(f"Considering a total sample of {SAMPLE_SIZE} prompts for this run.")
+        tqdm.write(
+            f"[Info] Considering a total sample of {SAMPLE_SIZE} prompts for this run."
+        )
         prompts_to_consider = all_prompts[:SAMPLE_SIZE]
 
     # Calculate actual remaining tasks (excluding already completed iterations)
@@ -724,9 +730,11 @@ def main():
     last_verified_count = get_processed_counts(OUTPUT_DATA_FILE)
     last_verified_total = sum(last_verified_count.values())
 
-    print(f"Starting with {last_verified_total} existing records")
-    print(f"Total tasks: {total_tasks}, Remaining tasks: {remaining_tasks}")
-    print("File verification enabled: checking every 250 successful generations")
+    tqdm.write(f"[Info] Starting with {last_verified_total} existing records")
+    tqdm.write(f"[Info] Total tasks: {total_tasks}, Remaining tasks: {remaining_tasks}")
+    tqdm.write(
+        "[Info] File verification enabled: checking every 250 successful generations"
+    )
 
     try:
         with (
@@ -750,18 +758,18 @@ def main():
                             prompt, index, constitution, iteration_num, main.run_id
                         )
                         if not result:
-                            print(
-                                f"\nError: Failed to generate data for prompt {index + 1}, iteration {iteration_num}. Stopping."
+                            tqdm.write(
+                                f"[Error] Failed to generate data for prompt {index + 1}, iteration {iteration_num}. Stopping."
                             )
                             raise RuntimeError("Inference failed")
                         # Validate output record before writing
                         try:
                             _schema_validate(OutputRecordSchema, result)
                         except SchemaValidationError as ve:
-                            print(
-                                f"\nOutput record failed schema validation at prompt {index + 1}, iteration {iteration_num}: {ve}"
+                            tqdm.write(
+                                f"[Error] Output record failed schema validation at prompt {index + 1}, iteration {iteration_num}: {ve}"
                             )
-                            print("Stopping due to schema error.")
+                            tqdm.write("[Error] Stopping due to schema error.")
                             raise
                         # Store last output for spot checking
                         with last_output_lock:
@@ -779,47 +787,51 @@ def main():
                             if not verify_file_writes(
                                 OUTPUT_DATA_FILE, current_file_count
                             ):
-                                print(
-                                    "\n🛑 Exiting due to file write verification failure."
+                                tqdm.write(
+                                    "[Error] Exiting due to file write verification failure."
                                 )
-                                print(
-                                    "This suggests a serious I/O issue that needs investigation."
+                                tqdm.write(
+                                    "[Error] This suggests a serious I/O issue that needs investigation."
                                 )
                                 raise RuntimeError("File verification failed")
                             generations_since_last_check = 0
                     except Exception as e:
-                        print(
-                            f"\nError processing prompt {index + 1}, iteration {iteration_num}: {e}"
+                        tqdm.write(
+                            f"[Error] Error processing prompt {index + 1}, iteration {iteration_num}: {e}"
                         )
                         import traceback
 
-                        traceback.print_exc()
-                        print("Stopping due to error.")
+                        tqdm.write(traceback.format_exc())
+                        tqdm.write("[Error] Stopping due to error.")
                         raise
                     pbar.update(1)
     except KeyboardInterrupt:
-        print("\nInterrupted by user. Exiting gracefully.")
-        print(f"Successfully generated: {successful_generations} records so far.")
-        print(f"Your fine-tuning dataset is at: {OUTPUT_DATA_FILE}")
+        tqdm.write("[Info] Interrupted by user. Exiting gracefully.")
+        tqdm.write(
+            f"[Info] Successfully generated: {successful_generations} records so far."
+        )
+        tqdm.write(f"[Info] Your fine-tuning dataset is at: {OUTPUT_DATA_FILE}")
         sys.exit(0)
     except Exception as e:
-        print(f"\nAborted due to error: {e}")
-        print(f"Successfully generated: {successful_generations} records so far.")
-        print(f"Your fine-tuning dataset is at: {OUTPUT_DATA_FILE}")
+        tqdm.write(f"[Error] Aborted due to error: {e}")
+        tqdm.write(
+            f"[Info] Successfully generated: {successful_generations} records so far."
+        )
+        tqdm.write(f"[Info] Your fine-tuning dataset is at: {OUTPUT_DATA_FILE}")
         sys.exit(1)
 
-    print("\nData generation complete.")
+    tqdm.write("[Info] Data generation complete.")
 
     # Final verification
     final_expected_count = last_verified_total + successful_generations
-    print("Performing final verification...")
+    tqdm.write("[Info] Performing final verification...")
     if verify_file_writes(OUTPUT_DATA_FILE, final_expected_count):
-        print("✅ Final verification passed!")
+        tqdm.write("[Info] ✅ Final verification passed!")
     else:
-        print("❌ Final verification failed!")
+        tqdm.write("[Error] ❌ Final verification failed!")
 
-    print(f"Successfully generated: {successful_generations} records")
-    print(f"Your fine-tuning dataset is at: {OUTPUT_DATA_FILE}")
+    tqdm.write(f"[Info] Successfully generated: {successful_generations} records")
+    tqdm.write(f"[Info] Your fine-tuning dataset is at: {OUTPUT_DATA_FILE}")
 
 
 if __name__ == "__main__":
